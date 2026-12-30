@@ -9,10 +9,12 @@
 #include <string>
 #include <algorithm>
 #include <map>
+#include <mutex>
 #include <set>
 #include <vector>
 #include "host.h"
 #include "net.h"
+#include "netwire.h"
 extern "C" void HostNetCancel(void);   // host/online.cpp
 void HostFinishDrawing();               // host/device.cpp
 
@@ -299,6 +301,120 @@ extern "C" int HostDiscFileModded(const char * name) { return ModFile(name) != n
 // Lets tests skip missions this disc does not have (host/start.cpp, JSRF_BLOCKING)
 extern "C" int HostDiscFileExists(const char * name) {
 	return GetFileAttributesW(TranslateRead(name).c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+// Online, when the server asks (FILESASK in host/netwire.h): every stage and mission file as the game would read it,
+// for wire::FilesRoot. That is the mod's file where a mod replaces the disc's. The game also reads the copies it keeps
+// in the cache, so a copy that isn't its file spoils the root, and is deleted so the next answer is the file's.
+// notes: what isn't the disc's own, for the log. Runs on a thread of its own: a first pass reads every file, later
+// ones only those whose size or time changed.
+static bool FileStat(const std::wstring & path, uint64_t & size, uint64_t & time) {
+	WIN32_FILE_ATTRIBUTE_DATA data;
+	if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data) || (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return false;
+	size = (uint64_t)data.nFileSizeHigh << 32 | data.nFileSizeLow;
+	time = (uint64_t)data.ftLastWriteTime.dwHighDateTime << 32 | data.ftLastWriteTime.dwLowDateTime;
+	return true;
+}
+
+static bool FileHash(const std::wstring & path, uint8_t hash[32]) {
+	struct Seen { uint64_t size, time; uint8_t hash[32]; };
+	static std::map<std::wstring, Seen> seen;
+	uint64_t size, time, sizeAfter, timeAfter;
+	if (!FileStat(path, size, time)) return false;
+	auto it = seen.find(path);
+	if (it != seen.end() && it->second.size == size && it->second.time == time) {
+		memcpy(hash, it->second.hash, 32);
+		return true;
+	}
+	HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+	if (file == INVALID_HANDLE_VALUE) return false;
+	static std::vector<uint8_t> buffer(1 << 20);
+	crypto_blake2b_ctx ctx;
+	crypto_blake2b_init(&ctx, 32);
+	DWORD done = 0;
+	BOOL ok;
+	while ((ok = ReadFile(file, buffer.data(), (DWORD)buffer.size(), &done, nullptr)) && done) crypto_blake2b_update(&ctx, buffer.data(), done);
+	CloseHandle(file);
+	if (!ok) return false;
+	crypto_blake2b_final(&ctx, hash);
+	// remembered only if nothing wrote to it meanwhile
+	if (FileStat(path, sizeAfter, timeAfter) && sizeAfter == size && timeAfter == time) {
+		Seen & s = seen[path];
+		s.size = size, s.time = time;
+		memcpy(s.hash, hash, 32);
+	}
+	return true;
+}
+
+// media\stage\custom\stg40_.bin -> media/stage/custom/stg40_.bin, in UTF-8. Only A to Z are lowered, so that every
+// machine and tools/stagehash.py make the same name.
+static std::string FileKey(const std::wstring & path) {
+	std::string key;
+	for (wchar_t c : path) {
+		unsigned u = (unsigned)c;
+		if (u == '\\') u = '/';
+		if (u >= 'A' && u <= 'Z') u += 32;
+		if (u < 0x80) key += (char)u;
+		else if (u < 0x800) key += (char)(0xC0 | u >> 6), key += (char)(0x80 | (u & 63));
+		else if (u < 0x10000) key += (char)(0xE0 | u >> 12), key += (char)(0x80 | (u >> 6 & 63)), key += (char)(0x80 | (u & 63));
+		else key += (char)(0xF0 | u >> 18), key += (char)(0x80 | (u >> 12 & 63)), key += (char)(0x80 | (u >> 6 & 63)), key += (char)(0x80 | (u & 63));
+	}
+	return key;
+}
+
+bool HostStageFiles(std::vector<wire::FileEntry> & out, std::vector<std::string> & notes) {
+	static std::mutex lock;   // one pass at a time
+	std::lock_guard<std::mutex> guard(lock);
+	out.clear();
+	notes.clear();
+	// the disc's files and the cache's, by key. The same name in another case is the same file.
+	std::map<std::string, std::wstring> files;
+	for (const std::wstring * base : { &DataFolder(), &CacheFolder() }) {
+		// the folders as this disc spells them
+		std::vector<std::wstring> found;
+		WIN32_FIND_DATAW data;
+		HANDLE find = FindFirstFileW((*base + L"Media\\*").c_str(), &data);
+		if (find == INVALID_HANDLE_VALUE) continue;
+		do {
+			if (!(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+			std::string key = FileKey(data.cFileName);
+			for (const char * folder : wire::FILES_FOLDERS)
+				if (key == folder) ListFiles(*base + L"Media\\" + data.cFileName + L"\\", std::wstring(L"Media\\") + data.cFileName + L"\\", found);
+		} while (FindNextFileW(find, &data));
+		FindClose(find);
+		for (const std::wstring & path : found)
+			if (path.back() != L'~') files.insert({ FileKey(path), path });   // ~ marks a copy the game hasn't finished
+	}
+	bool whole = true;
+	auto there = [](const std::wstring & path) { return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES; };
+	for (auto & [key, path] : files) {
+		wire::FileEntry entry = { key, {} };
+		auto mod = ModFiles().find(Lower(path));
+		std::wstring file = mod != ModFiles().end() ? mod->second : DataFolder() + path, cached = CacheFolder() + path;
+		bool have = FileHash(file, entry.hash);
+		if (mod != ModFiles().end()) notes.push_back(FileKey(mod->second.substr(ModsFolder().size())) + " from mods is in place of " + key);
+		uint8_t copy[32];
+		if (!there(cached + L"~") && FileHash(cached, copy) && (!have || memcmp(copy, entry.hash, 32))) {
+			if (have) {
+				// either could be the one the game reads next, so this is neither: a root no server allows
+				notes.push_back("the cache's copy of " + key + " wasn't that file. It is deleted now: connect again");
+				DeleteFileW(cached.c_str());
+				uint8_t both[64];
+				memcpy(both, entry.hash, 32);
+				memcpy(both + 32, copy, 32);
+				crypto_blake2b(entry.hash, 32, both, sizeof both);
+			} else {
+				memcpy(entry.hash, copy, 32);   // only the cache has it
+			}
+			have = true;
+		}
+		if (!have) {
+			notes.push_back(key + " can't be read");
+			whole = false;
+		}
+		out.push_back(entry);
+	}
+	return whole && !out.empty();
 }
 
 static void * ReadWhole(const std::wstring & path, unsigned * size) {

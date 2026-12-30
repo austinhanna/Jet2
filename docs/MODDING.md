@@ -11,7 +11,7 @@ Everything goes in the `mods` folder beside the launcher. The launcher's **Mods*
 | `mods/graffiti` | Your own graffiti | `.png` | Everyone sees them |
 | `mods/music` | Your own songs | `.mp3`, `.flac`, `.wav` | Only you |
 | `mods/textures` | Fonts, menus, the HUD and any other picture, replaced | `.png` | Only you |
-| any other folder | Any game file, replaced | the game's own | Only you |
+| any other folder | Any game file, replaced | the game's own | Only you. Stages and missions can keep you out of a server (below) |
 
 Restart the game after changing mods. Skins are the exception: they reload while you play.
 
@@ -144,6 +144,14 @@ Put `.mp3`, `.flac` or `.wav` files in `mods/music`. **Game > Custom Music** in 
 ## Any other game file
 
 Copy the file's name from `game/Media`, put your version in a folder of its own under `mods` (for example `mods/my stage/`), and it replaces the original. If the same name is in more than one folder of `game/Media`, copy the folders from `Media` on: `mods/my sounds/Media/Sounds/SE/pv_rapid.dat`. These only change your own game.
+
+### Stages and missions online
+
+A server can require everyone to have its stage and mission files, so that all players skate the same stages. It then checks every game that connects, and again while you play. Any difference in `Media/Stage`, `Media/Mission` or `Media/StgObj` keeps you out: a mod that replaces one of those files, or a changed file in the `game` folder. Offline, and on servers that don't check, nothing changes.
+
+- If a server refuses you for this, `jsrf.log` names what differs in lines starting `online: files:`. Take those mods out of `mods` and restart the game.
+- Skins, characters, graffiti, music and textures are never part of the check.
+- To run a server for a stage pack of your own, every player needs the same files. Start the game with the pack and the environment variable `JSRF_STAGEHASH=1`, go online, and give the server the root from the line `online: files: ... root` in `jsrf.log`. For a game folder without mods, `python tools/stagehash.py <game folder>` prints the same root.
 
 
 ## When something doesn't work

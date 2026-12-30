@@ -52,6 +52,7 @@ double HostGameSeconds();   // host/device.cpp
 
 int HostSkinMine(int character, int kinds[4], uint64_t hashes[4], const uint8_t * bytes[4]);   // host/skins.cpp
 bool HostModelMine(int character, const std::vector<uint8_t> * files[2]);                         // host/skins.cpp
+bool HostStageFiles(std::vector<wire::FileEntry> & files, std::vector<std::string> & notes);      // host/files.cpp
 
 namespace {
 
@@ -494,6 +495,57 @@ void Send(Type type, const Writer & w) {
 	SendRaw(packet, Seal(s_link, packet, type, w.data, w.size));
 }
 
+// The server can ask for proof that this game's stage and mission files are its own (FILESASK, host/netwire.h). The
+// files are read on a thread of their own, since the first pass takes a while, and the answer goes out when it is
+// done. Each ask gets a new pass, because the files can change while the game runs. JSRF_STAGEHASH=1 also makes a
+// pass when connecting, for the root in jsrf.log: what a server's owner gives it to allow this game's files.
+std::mutex s_filesLock;
+bool s_filesBusy, s_filesKnown;
+double s_filesAt;              // when the last pass ended
+FilesAnswer s_files;
+bool s_filesAsked;             // the server waits for an answer, to s_filesNumber
+uint32_t s_filesNumber;
+
+void FilesPass() {
+	std::vector<FileEntry> files;
+	std::vector<std::string> notes;
+	bool whole = HostStageFiles(files, notes);
+	FilesAnswer answer = {};
+	answer.count = (uint16_t)std::min(files.size(), (size_t)0xFFFF);
+	FilesRoot(files, answer.root);
+	static std::string logged;   // only this thread, one at a time
+	std::string text = Hex(answer.root, 32);
+	for (const std::string & note : notes) text += "\n" + note;
+	if (text != logged) {
+		logged = text;
+		Log("files: %zu stage and mission files, root %s%s", files.size(), Hex(answer.root, 32).c_str(), whole ? "" : " (not all could be read)");
+		for (size_t i = 0; i < notes.size() && i < 40; i++) Log("files: %s", notes[i].c_str());
+		if (notes.size() > 40) Log("files: and %zu more", notes.size() - 40);
+	}
+	std::lock_guard<std::mutex> guard(s_filesLock);
+	s_files = answer;
+	s_filesKnown = true;
+	s_filesAt = Now();
+	s_filesBusy = false;
+}
+
+// Starts a pass, or sends the answer of one that just ended
+void FilesReply(double now) {
+	if (!s_filesAsked || !s_welcomed) return;
+	std::lock_guard<std::mutex> guard(s_filesLock);
+	if (s_filesBusy) return;
+	if (!s_filesKnown || now - s_filesAt > 2) {
+		s_filesBusy = true;
+		std::thread(FilesPass).detach();
+		return;
+	}
+	s_files.number = s_filesNumber;
+	Writer w;
+	PutFiles(w, s_files);
+	Send(FILES, w);
+	s_filesAsked = false;
+}
+
 void CloseSocket() {
 	if (s_socket != INVALID_SOCKET) closesocket(s_socket);
 	s_socket = INVALID_SOCKET;
@@ -542,6 +594,7 @@ void Begin() {
 	s_clock.clear(), s_clockSet = false;   // the server may have restarted, and its clock with it
 	s_held.clear();
 	s_sent = 0;
+	s_filesAsked = false;
 	{
 		std::lock_guard<std::mutex> guard(s_lookupLock);
 		s_lookupDone = false;
@@ -1125,6 +1178,16 @@ void Receive(double now) {
 			}
 			break;
 		case CLOCK: ClockHeard(r, now); break;
+		case FILESASK: {
+			uint32_t number = r.u32();
+			if (!r.ok) break;
+			static bool said;
+			if (!said) Log("the server checks this game's stage and mission files");
+			said = true;
+			s_filesAsked = true, s_filesNumber = number;
+			if (s_state == CONNECTING) s_began = now;   // it waits for the answer, which can take longer than a join may
+			break;
+		}
 		case DID: {   // the server has this player's actions up to this one
 			uint16_t itemed = r.u16();
 			while (r.ok && !s_itemsOut.empty() && (int16_t)(s_itemsOut.front().first - itemed) <= 0) s_itemsOut.pop_front();
@@ -1178,6 +1241,7 @@ void Poll() {
 		}
 	}
 	Receive(now);
+	FilesReply(now);
 	if (s_state == CONNECTING) {
 		if (s_server.sin_port && now - s_sent > 0.5) {
 			s_sent = now;
@@ -1294,6 +1358,13 @@ void HostNetConnect(void) {
 	s_chat.clear();
 	Begin();
 	Log("connecting to %s as %s", ServerText().c_str(), s_ownName.c_str());
+	if (getenv("JSRF_STAGEHASH")) {
+		std::lock_guard<std::mutex> guard(s_filesLock);
+		if (!s_filesBusy) {
+			s_filesBusy = true;
+			std::thread(FilesPass).detach();
+		}
+	}
 }
 
 void HostNetCancel(void) { Leave(); }

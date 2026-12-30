@@ -6,10 +6,12 @@
 // A packet is a header (kind, protocol number, session) and a body. HELLO, WELCOME, INFOASK and INFO are open. The
 // rest are sealed with the session's key (XChaCha20-Poly1305) and numbered. The key comes from an X25519 exchange
 // between the game's key for the session and two of the server's: its permanent one and one for the session.
+#include <algorithm>
 #include <map>
 #include <stdint.h>
 #include <string.h>
 #include <string>
+#include <vector>
 #include "monocypher.h"
 
 namespace wire {
@@ -30,6 +32,7 @@ enum Type : uint8_t {
 	LINK, SAVE,                                            // 0.9.16, dropped by older servers
 	CLOCK, DID,                                            // both below
 	SKIN, SKINASK, SKINS,                                  // skins (below); older servers drop these
+	FILESASK, FILES,                                       // stage and mission files (below); older ends drop these
 	TYPES
 };
 inline bool Sealed(int type) { return type >= JOIN && type < TYPES; }
@@ -464,6 +467,78 @@ inline void GetSkin(Reader & r, Skin & s) {
 	if (s.model[0])
 		for (int i = 0; i < SKIN_MOST; i++) s.kind[i] = 0, s.hash[i] = 0;
 }
+
+// FILESASK and FILES: a server can require every game to have its stage and mission files, so that everyone skates the
+// same stages and nobody gains from a changed one. The server decides and checks; a game only answers.
+//
+// The server sends FILESASK (a number of its choice) whenever it wants proof: instead of ACCEPT while a game joins, and
+// again later as often as it likes. The game replies FILES: that number, the root of its files (FilesRoot) and how
+// many there are. A root that isn't one the server allows (FilesGate) gets REFUSE, or BYE once the game is in, with
+// FILES_REFUSED. An answer can take seconds the first time, when the game reads every file, and can be lost: the
+// server asks again until it has one. A server that doesn't check never asks, and a game that is never asked reads
+// nothing.
+//
+// This keeps out changed files, by accident or on purpose. It can't keep out a changed game, which can answer
+// anything.
+//
+// The root covers every file under FILES_FOLDERS as the game would read it: a mod's file in place of the disc's, and
+// the cache's copy if it differs (host/files.cpp, HostStageFiles). Each file is its path from media/ on, in lower
+// case with forward slashes, and the BLAKE2b-256 of its bytes. tools/stagehash.py makes the same root from a folder.
+const char * const FILES_FOLDERS[] = { "mission", "stage", "stgobj" };   // under Media, with their subfolders
+const char FILES_REFUSED[] = "Your stage or mission files are not this server's. Take out the mods that change them (jsrf.log names them) and connect again.";
+struct FileEntry { std::string path; uint8_t hash[32]; };
+inline void FilesRoot(std::vector<FileEntry> & files, uint8_t root[32]) {
+	std::sort(files.begin(), files.end(), [](const FileEntry & a, const FileEntry & b) { return a.path < b.path; });
+	crypto_blake2b_ctx ctx;
+	crypto_blake2b_init(&ctx, 32);
+	crypto_blake2b_update(&ctx, (const uint8_t *)"jet2 files 1", 12);
+	for (const FileEntry & f : files) {
+		uint8_t length[2] = { (uint8_t)(f.path.size() & 255), (uint8_t)(f.path.size() >> 8 & 255) };
+		crypto_blake2b_update(&ctx, length, 2);
+		crypto_blake2b_update(&ctx, (const uint8_t *)f.path.data(), f.path.size() & 0xFFFF);
+		crypto_blake2b_update(&ctx, f.hash, 32);
+	}
+	crypto_blake2b_final(&ctx, root);
+}
+struct FilesAnswer { uint32_t number; uint8_t root[32]; uint16_t count; };
+inline void PutFiles(Writer & w, const FilesAnswer & a) { w.u32(a.number); w.bytes(a.root, 32); w.u16(a.count); }
+inline bool GetFiles(Reader & r, FilesAnswer & a) {
+	a.number = r.u32();
+	r.bytes(a.root, 32);
+	a.count = r.u16();
+	return r.ok;
+}
+
+inline std::string Hex(const uint8_t * bytes, size_t n);
+inline bool FromHex(const std::string & text, uint8_t * bytes, size_t n);
+// The server's rule: the roots it lets in. One for each disc it takes (they differ by region), or for the stage pack
+// its players must have. Empty: no check, and it never asks.
+struct FilesGate {
+	std::vector<std::string> allowed;   // lower-case hex
+	bool On() const { return !allowed.empty(); }
+	// From the server's settings: roots in hex, separated by spaces or commas. "", "0" or "off" turns the check off.
+	// False, and off, if one of them isn't a root.
+	bool Set(const std::string & text) {
+		allowed.clear();
+		if (text == "0" || text == "off") return true;
+		for (size_t at = 0; at < text.size();) {
+			size_t end = text.find_first_of(" ,;\t\r\n", at);
+			if (end == std::string::npos) end = text.size();
+			if (end > at) {
+				uint8_t root[32];
+				if (!FromHex(text.substr(at, end - at), root, 32)) { allowed.clear(); return false; }
+				allowed.push_back(Hex(root, 32));
+			}
+			at = end + 1;
+		}
+		return true;
+	}
+	// Whether a game with this answer may play. number: the one the server last sent that game.
+	bool Passes(const FilesAnswer & a, uint32_t number) const {
+		if (!On()) return true;
+		return a.number == number && std::find(allowed.begin(), allowed.end(), Hex(a.root, 32)) != allowed.end();
+	}
+};
 
 // Versus games in the world, several at once. Someone starts one (/race), players have thirty seconds to join, go to
 // its arena together, and return to where they were afterwards. The server sends its state ten times a second
